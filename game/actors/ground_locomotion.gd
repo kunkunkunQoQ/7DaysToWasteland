@@ -4,6 +4,8 @@ extends RefCounted
 
 const GroundTraction := preload("res://game/world/ground_traction.gd")
 
+enum Support { NONE, TRAILING, PLANTED }
+
 class Foot:
 	var body: RigidBody3D
 	var original_contacts: int
@@ -50,7 +52,7 @@ var _rest_hip := Vector3.ZERO
 var _mass := 0.0
 var _gravity := 18.0
 
-func _init(rig: Node3D) -> void:
+func _init(rig: WastelandActiveRagdoll) -> void:
 	_gravity = rig._gravity
 	for part in rig._parts: _mass += part.body.mass
 	for index: int in rig.balance._feet:
@@ -68,7 +70,7 @@ func _track_foot(body: RigidBody3D) -> Foot:
 		_feet[body] = foot
 	return foot
 
-func plan(rig: Node3D, request: Vector3, planted: Array[StringName], normal: Vector3) -> void:
+func plan(rig: WastelandActiveRagdoll, request: Vector3, planted: Array[StringName], normal: Vector3) -> void:
 	on_ground = true
 	desired = request.slide(Vector3.UP)
 	if not desired.is_zero_approx(): _rest_surface = null
@@ -100,7 +102,7 @@ func airborne() -> void:
 		foot.release_grip()
 		if is_instance_valid(foot.body): foot.set_friction(foot.native_friction)
 
-func landing_normal(rig: Node3D) -> Vector3:
+func landing_normal(rig: WastelandActiveRagdoll) -> Vector3:
 	# A sole can touch the ground before the follower capsule does.
 	var normal := Vector3.ZERO
 	landing_surface_velocity = Vector3.ZERO
@@ -233,13 +235,11 @@ func _set_grip(foot: Foot) -> void:
 		PhysicsServer3D.generic_6dof_joint_set_flag(foot.grip, axis, PhysicsServer3D.G6DOF_JOINT_FLAG_ENABLE_ANGULAR_LIMIT, false)
 	PhysicsServer3D.generic_6dof_joint_set_flag(foot.grip, Vector3.AXIS_Y, PhysicsServer3D.G6DOF_JOINT_FLAG_ENABLE_LINEAR_LIMIT, false)
 
-func is_planned_stance(body: RigidBody3D) -> bool:
+func foot_support(body: RigidBody3D) -> Support:
 	var foot: Foot = _feet.get(body)
-	return on_ground and foot != null and _stance.has(foot)
-
-func is_stance(body: RigidBody3D) -> bool:
-	var foot: Foot = _feet.get(body)
-	return on_ground and foot != null and (_stance.has(foot) or _loaded.has(foot))
+	if foot == null: return Support.NONE
+	if foot.wants_grip: return Support.PLANTED
+	return Support.TRAILING if _loaded.has(foot) else Support.NONE
 
 func _rest_correction(hip: RigidBody3D, relative: Vector3, normal: Vector3) -> Vector3:
 	# Keep the hips balanced over the settled feet, including aboard a moving
@@ -259,12 +259,12 @@ func _rest_correction(hip: RigidBody3D, relative: Vector3, normal: Vector3) -> V
 		return Vector3.ZERO
 	return offset.slide(normal) * 70.0
 
-func push(rig: Node3D, hip_goal: Vector3, gravity: float, dt: float) -> void:
+func ground_reaction(rig: WastelandActiveRagdoll, hip_goal: Vector3, gravity: float, dt: float) -> Vector3:
 	var hip: RigidBody3D = rig._parts[0].body
 	_contacts(hip)
 	if _loaded.is_empty():
 		_rest_surface = null
-		return
+		return Vector3.ZERO
 	var surface_velocity := Vector3.ZERO
 	var normal := Vector3.ZERO
 	var traction := 0.0
@@ -298,15 +298,13 @@ func push(rig: Node3D, hip_goal: Vector3, gravity: float, dt: float) -> void:
 	tangent += _rest_correction(hip, relative, normal)
 	var braking_load := gravity * normal.y * 2.0 * brace
 	tangent = tangent.limit_length((extension + braking_load) * traction)
-	# Distribute the stance impulse along the joint chain by mass. Applying the
-	# entire body's impulse to a light ankle in one tick can buckle both knees.
+	# Each motor adds its share of this ground reaction to the limb's impulse.
 	var velocity_change := tangent * dt
-	for part in rig._parts:
-		part.body.apply_central_impulse(velocity_change * part.body.mass)
 	for foot in _loaded:
 		var platform := foot.surface as RigidBody3D
 		if platform and not platform.freeze:
 			platform.apply_impulse(-velocity_change * _mass * foot.load_weight, foot.point - platform.global_position)
+	return velocity_change
 
 func balance_torque(hip: RigidBody3D, impulse: Vector3) -> void:
 	if _loaded.is_empty(): return
@@ -325,7 +323,7 @@ func supports_step(hip: RigidBody3D, top: Vector3, forward: Vector3) -> bool:
 			return true
 	return false
 
-func jump(rig: Node3D, up_speed: float) -> bool:
+func jump(rig: WastelandActiveRagdoll, up_speed: float) -> bool:
 	var hip: RigidBody3D = rig._parts[0].body
 	_contacts(hip)
 	if _loaded.is_empty(): return false

@@ -24,6 +24,7 @@ func restore_combat(rows: Dictionary, play_hits := false) -> void:
 const SCHOOL_SIZE := 6
 const FLIGHT_TIME := 3.6
 const WATCH_RANGE := 78.0
+const FULL_MOTION_RADIUS := 30.0
 const APRIL_FACE := preload("res://game/art/april_face.gd")
 const SpeciesFaces := preload("res://game/art/species_faces.gd")
 const HeronRig := preload("res://game/art/heron_rig.gd")
@@ -34,6 +35,7 @@ const FISH_FACE_CENTER := FishRig.MASK_AT
 const FISH_FACE_SIZE := FishRig.MASK_SIZE
 
 class Habitat:
+	var route_group := 0
 	var perches: Array[Vector3] = []
 	var perch := 0
 	var next_perch := 1
@@ -64,6 +66,8 @@ class Habitat:
 	var heron_id := ""
 	var fish_ids: Array[String] = []
 	var fish_poses: Array[Transform3D] = []
+	var fish_drives: Array[ActiveMotion] = []
+	var drawn_fish := 0
 
 var habitats: Array[Habitat] = []
 var inland:Dictionary={}
@@ -73,6 +77,9 @@ var stream: WastelandStream
 var session: Node
 var countdown := 0.0
 var last_time := -1.0
+var _route_period := 0.048
+var _route_last := PackedFloat64Array([-1.0, -1.0, -1.0])
+var _route_due := PackedFloat64Array([0.0, 0.0, 0.0])
 
 func configure(owner_stream: WastelandStream) -> void:
 	stream = owner_stream
@@ -120,6 +127,7 @@ func configure(owner_stream: WastelandStream) -> void:
 			animal.position = home
 			animal.phase = i*1.93 + (0.45 if turtle else 1.18)
 			animal.hide()
+			animal.route_group = bottom_life.size() % _route_due.size()
 			bottom_life.append(animal)
 
 	if stream.generator.revision>=3:
@@ -163,6 +171,7 @@ func _load_inland(cell:Vector2i)->void:
 		specimen.position=at
 		specimen.phase=fposmod(roll*0.13+i*1.37,TAU)
 		specimen.hide()
+		specimen.route_group = bottom_life.size() % _route_due.size()
 		bottom_life.append(specimen)
 		animals.append(specimen)
 	var patch:Habitat
@@ -199,6 +208,7 @@ func _unload_inland(cell:Vector2i)->void:
 	inland.erase(cell)
 
 func _mount_habitat(patch:Habitat)->void:
+	patch.route_group = habitats.size() % _route_due.size()
 	patch.heron_id = combat.identity("heron", patch.perches[0])
 	add_child(patch.bird)
 	patch.bird.position = patch.perches[0]
@@ -222,6 +232,7 @@ func _mount_habitat(patch:Habitat)->void:
 	var counts:=[0,0]
 	for i in SCHOOL_SIZE:
 		patch.fish_ids.append(combat.identity("lake_fish", patch.fishes, i))
+		patch.fish_drives.append(null)
 		patch.beats.append(patch.phase + i * 1.7)
 		patch.fish_poses.append(Transform3D(Basis.IDENTITY, Vector3.INF))
 		var face_index:=_face_at(patch.fishes,"lake_fish",i)
@@ -258,21 +269,33 @@ func _shore_point(x: float, depth: float) -> Vector3:
 				return Vector3(x, y, z)
 	return Vector3.INF
 
-func _process(delta: float) -> void:
-	countdown -= delta
-	if countdown > 0.0 or not is_instance_valid(session) or session.player == null:
-		return
+func _process(_delta: float) -> void:
+	if not is_instance_valid(session) or session.player == null: return
+	# The school has no shadow casters. Upload the latest solved bodies at most
+	# once per drawn frame, even if several physics steps ran between frames.
+	_refresh_visible_skins()
 	var now := float(session.clock.elapsed)
-	countdown = 0.048
-	if now == last_time:
+	var refresh_all := countdown <= 0.0 or now < last_time or now - last_time > 0.3
+	if now == last_time or (not refresh_all and now < last_time + countdown):
 		return
-	var step := clampf(now - last_time, 0.0, 0.3)
+	var steps := Vector3(-1.0,-1.0,-1.0)
+	# Stagger route authoring across frames. Slow frames catch up all due groups,
+	# while terrain loads and network restores refresh all targets together.
+	for group in _route_due.size():
+		if refresh_all or now >= _route_due[group]:
+			steps[group] = clampf(now - _route_last[group], 0.0, 0.3)
+			_route_last[group] = now
+			if not refresh_all:
+				_route_due[group] += _route_period * (1.0 + floorf((now - _route_due[group]) / _route_period))
 	last_time = now
 	var eyes: Array[Vector3] = [session.player.global_position]
+	var views: Array[Array] = [session.player.camera.get_frustum()]
 	var network: Node = session.network
 	if is_instance_valid(network):
 		if network.server():
-			eyes.append_array(session.guest_positions())
+			for guest: WastelandSurvivor in network.living_guests():
+				eyes.append(guest.global_position)
+				views.append(guest.camera.get_frustum())
 		elif session.replica:
 			eyes.append_array(network.replica_positions())
 	combat.advance(self, now, eyes)
@@ -285,6 +308,8 @@ func _process(delta: float) -> void:
 		var in_range := nearest.distance_squared_to(patch.fishes) < WATCH_RANGE * WATCH_RANGE
 		var rendered := eyes[0].distance_squared_to(patch.fishes) < WATCH_RANGE * WATCH_RANGE
 		nearby = nearby or in_range
+		var step := steps[patch.route_group]
+		if step < 0.0: continue
 		patch.rings.visible = false
 		if not combat.absent(patch.heron_id):
 			var previous := patch.bird.global_position
@@ -295,12 +320,12 @@ func _process(delta: float) -> void:
 			_follow_bank(patch.heron_id,patch.bird,previous,on_bank,patch.upper.planted_feet,step,0.50,0.0)
 			if now-patch.took_off>=0.0 and now-patch.took_off<=0.16: patch.flight_start=patch.bird.global_position
 			patch.bird.visible = stream.at_surface(patch.bird.position)
-			_drive(patch.heron_id,patch.upper.bones,patch.bird.visible,on_bank)
+			_drive(patch.heron_id,patch.upper.bones,patch.bird.visible,on_bank,_distant(patch.bird.global_position,2.0,eyes,views))
 		else:
 			patch.bird.hide()
 			_drop_driver(patch.heron_id)
 		_update_school(patch, nearest, now, step, rendered)
-		_drive_school(patch)
+		_drive_school(patch, _distant(patch.fishes,5.0,eyes,views))
 	for animal in bottom_life:
 		var closest := eyes[0]
 		for at in eyes:
@@ -308,6 +333,8 @@ func _process(delta: float) -> void:
 				closest = at
 		var id: String = animal.get_meta("lake_id")
 		nearby = nearby or closest.distance_squared_to(animal.anchor)<45.0*45.0
+		var step := steps[animal.route_group]
+		if step < 0.0: continue
 		if combat.absent(id):
 			_drop_driver(id)
 			animal.hide()
@@ -322,9 +349,49 @@ func _process(delta: float) -> void:
 		animal.grounded_speed = _follow_bank(id,animal,previous,on_bed,animal.planted_feet,step,0.70 if animal.species=="pond_turtle" else 1.25,clearance)
 		animal.visible = stream.at_surface(animal.position)
 		animal.active_pose = animal.visible
-		_drive(id,animal.bones,animal.active_pose,on_bed)
-	if not nearby:
-		countdown = 0.12 if not drivers.is_empty() else 0.4
+		_drive(id,animal.bones,animal.active_pose,on_bed,_distant(animal.global_position,1.5,eyes,views))
+	var period := 0.048 if nearby else 0.12 if not drivers.is_empty() else 0.4
+	if refresh_all or period != _route_period:
+		_route_period = period
+		for group in _route_due.size():
+			_route_due[group] = now + period * (group + 1) / _route_due.size()
+	countdown = maxf(0.00001, minf(_route_due[0],minf(_route_due[1],_route_due[2])) - now)
+
+func _distant(point: Vector3, radius: float, eyes: Array[Vector3], views: Array[Array]) -> bool:
+	var near_distance := FULL_MOTION_RADIUS + radius
+	for eye in eyes:
+		if eye.distance_squared_to(point) <= near_distance * near_distance: return false
+	for planes in views:
+		if _in_view(point,radius,planes): return false
+	return true
+
+func _in_view(point: Vector3, radius: float, planes: Array) -> bool:
+	for plane: Plane in planes:
+		if plane.distance_to(point) > radius: return false
+	return true
+
+func _refresh_visible_skins() -> void:
+	var view := get_viewport().get_camera_3d()
+	if not view: return
+	var planes := view.get_frustum()
+	for patch in habitats:
+		_refresh_on_entry(drivers.get(patch.heron_id),2.0,planes)
+		if not patch.school.visible: continue
+		for index in patch.fish_drives.size():
+			var rig := patch.fish_drives[index]
+			if rig and _in_view(rig.center(), 1.0, planes):
+				rig.distant_motors = false
+				_fish_pose(patch,index,rig.segment_world_pose(0),rig)
+				patch.drawn_fish |= 1 << index
+			elif patch.drawn_fish & (1 << index):
+				_clear_fish_mesh(patch,index)
+	for animal in bottom_life:
+		_refresh_on_entry(drivers.get(animal.get_meta("lake_id")),1.5,planes)
+
+func _refresh_on_entry(rig: ActiveMotion, radius: float, planes: Array) -> void:
+	if rig and rig.distant_motors and _in_view(rig.center(),radius,planes):
+		rig.refresh_distant_skin()
+		rig.distant_motors = false
 
 func _restore_targets(id: String) -> void:
 	if drivers.has(id): drivers[id].restore_targets()
@@ -350,18 +417,19 @@ func _follow_bank(id: String, model: Node3D, previous: Vector3, grounded: bool, 
 	model.global_position = foot
 	return follow.length()
 
-func _drive(id: String, skeleton: Skeleton3D, simulation_ready: bool, grounded: bool) -> void:
-	var existing: Node3D = drivers.get(id)
+func _drive(id: String, skeleton: Skeleton3D, simulation_ready: bool, grounded: bool, distant: bool) -> void:
+	var existing: ActiveMotion = drivers.get(id)
 	if not simulation_ready:
 		_drop_driver(id)
+		return
 	elif existing == null:
-		var drive: Node3D = ActiveMotion.start(self,skeleton,stream)
-		if drive != null:
-			drive.balance.support_enabled = grounded
-			drivers[id] = drive
+		existing = ActiveMotion.start(self,skeleton,stream)
+		if existing == null: return
+		drivers[id] = existing
 	else:
-		existing.balance.support_enabled = grounded
 		existing.capture_targets()
+	existing.balance.support_enabled = grounded
+	existing.distant_motors = distant
 
 func _drop_driver(id: String) -> void:
 	var rig := take_driver(id)
@@ -373,8 +441,7 @@ func take_driver(id: String) -> ActiveMotion:
 	ground_destinations.erase(id)
 	if individual_fish.has(id):
 		var fish: Dictionary = individual_fish[id]
-		if rig != null and fish.has("sync"):
-			rig.pose_applied.disconnect(fish.sync)
+		fish.patch.fish_drives[fish.slot] = null
 		fish.model.queue_free()
 		individual_fish.erase(id)
 	return rig
@@ -407,15 +474,15 @@ func resume_animal(id: String, kind: String, rig: ActiveMotion, at: Transform3D)
 func _school_member(patch: Habitat, index: int, pose: Transform3D) -> Dictionary:
 	var id := patch.fish_ids[index]
 	if not individual_fish.has(id):
-		var fish := FishRig.new()
+		var fish := Node3D.new()
 		add_child(fish)
 		fish.hide()
 		fish.global_transform = pose
-		var skeleton := fish.build_physical("local" if patch.mottled else "",patch.face_slots[index].x,patch.beats[index],patch.dart)
-		individual_fish[id] = {"model":fish,"skeleton":skeleton}
+		var skeleton := FishRig.build_school(fish,patch.mottled,patch.beats[index],patch.dart)
+		individual_fish[id] = {"model":fish,"skeleton":skeleton,"patch":patch,"slot":index}
 	return individual_fish[id]
 
-func _drive_school(patch: Habitat) -> void:
+func _drive_school(patch: Habitat, distant: bool) -> void:
 	for i in patch.fish_ids.size():
 		var id := patch.fish_ids[i]
 		var pose := patch.fish_poses[i]
@@ -427,12 +494,13 @@ func _drive_school(patch: Habitat) -> void:
 		_restore_targets(id)
 		member.model.global_transform = pose
 		FishRig.pose_physical(member.skeleton, beat, patch.dart)
-		_drive(id, member.skeleton, true, false)
-		if not member.has("sync") and drivers.has(id):
-			var sync := _sync_school_member.bind(patch,i,member.skeleton)
-			drivers[id].pose_applied.connect(sync)
-			member.sync = sync
-			sync.call()
+		_drive(id, member.skeleton, true, false, distant)
+		if patch.fish_drives[i] == null and drivers.has(id):
+			var drive: ActiveMotion = drivers[id]
+			drive.use_batched_skin()
+			patch.fish_drives[i] = drive
+			_fish_pose(patch,i,drive.segment_world_pose(0),drive)
+			patch.drawn_fish |= 1 << i
 
 func _update_heron(patch: Habitat, eyes: Array[Vector3], now: float) -> void:
 	var elapsed := now - patch.took_off
@@ -554,15 +622,11 @@ func _update_school(patch: Habitat, observer: Vector3, now: float, delta: float,
 			var surface := Vector3(lead.x, 0.042, lead.z)
 			patch.rings.multimesh.set_instance_transform(ring, Transform3D(Basis.IDENTITY.scaled(Vector3(radius * 1.25, 0.23, radius)), surface))
 
-func _sync_school_member(patch: Habitat, index: int, skeleton: Skeleton3D) -> void:
-	_fish_pose(patch,index,skeleton.global_transform,skeleton)
-
-func _fish_pose(patch: Habitat, index: int, frame: Transform3D, skeleton: Skeleton3D = null) -> void:
-	var pose := frame
-	for part in patch.segments.size():
-		var segment := frame*skeleton.get_bone_global_pose(part) if skeleton else frame
+func _fish_pose(patch: Habitat, index: int, pose: Transform3D, drive: ActiveMotion = null) -> void:
+	patch.segments[0].multimesh.set_instance_transform(index,pose)
+	for part in range(1,patch.segments.size()):
+		var segment := drive.segment_world_pose(part) if drive else pose
 		patch.segments[part].multimesh.set_instance_transform(index,segment)
-		if part==0: pose = segment
 	var face := Transform3D(Basis.IDENTITY.scaled(Vector3(FISH_FACE_SIZE.x, FISH_FACE_SIZE.y, FISH_FACE_SIZE.x)), FISH_FACE_CENTER)
 	patch.faces.multimesh.set_instance_transform(index, pose * face)
 	var slot:=patch.face_slots[index]
@@ -572,6 +636,10 @@ func _fish_pose(patch: Habitat, index: int, frame: Transform3D, skeleton: Skelet
 func _hide_member(patch: Habitat, index: int) -> void:
 	if not patch.fish_poses[index].origin.is_finite(): return
 	patch.fish_poses[index].origin = Vector3.INF
+	_clear_fish_mesh(patch,index)
+
+func _clear_fish_mesh(patch: Habitat, index: int) -> void:
+	patch.drawn_fish &= ~(1 << index)
 	_fish_pose(patch, index, Transform3D(Basis.from_scale(Vector3.ONE * 0.00001), patch.fishes))
 
 func preview_model(parent: Node, id: String, morph: String, face:=0) -> Node3D:

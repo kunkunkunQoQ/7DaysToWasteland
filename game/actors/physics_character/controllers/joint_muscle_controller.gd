@@ -48,7 +48,7 @@ static func _gains(id: String) -> Vector3:
 
 ## Axis-angle logarithm, continuous through the usual quaternion sign flip.
 static func rotation_error(target: Basis, current: Basis) -> Vector3:
-	var q := (target * current.transposed()).orthonormalized().get_rotation_quaternion()
+	var q := (target * current.transposed()).get_rotation_quaternion()
 	if q.w < 0.0:
 		q = -q
 	var axis_sin := Vector3(q.x, q.y, q.z)

@@ -357,24 +357,35 @@ func _dress(rows: Array) -> void:
 	if terrain_accessory_shader == null:
 		terrain_accessory_shader = ShaderMaterial.new()
 		terrain_accessory_shader.shader = preload("res://shaders/scenery.gdshader")
+	var auto_instance := RenderingServer.get_current_rendering_method() == "forward_plus"
 	for group in groups:
 		var row: Dictionary = groups[group]
 		var transforms: Array[Transform3D] = []
 		transforms.assign(row.transforms)
 		var tree: bool = row.id in ["oak","pine","snow_fir","frost_fir","birch","snag"]
 		var close_range := 58.0 if tree else 31.0
-		var near_mesh := _nature_mesh(row.id, row.variant, true)
-		var distant_mesh := _nature_mesh(row.id, row.variant, false)
-		var high := WastelandLook.instanced(decoration_root, near_mesh, transforms)
-		var low := WastelandLook.instanced(decoration_root, distant_mesh, transforms)
-		high.material_override = terrain_accessory_shader
-		low.material_override = terrain_accessory_shader
-		high.visibility_range_end = close_range
-		low.visibility_range_begin = close_range
-		instances[group] = [high, low]
-		if not tree:
-			high.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			low.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var meshes := [_nature_mesh(row.id, row.variant, true), _nature_mesh(row.id, row.variant, false)]
+		# Forward+ can batch individual meshes across chunks. Tiny MultiMeshes would
+		# each cost a separate draw. Dense patches still benefit from their shared cull.
+		var sparse := auto_instance and transforms.size() <= 3
+		var draws: Array[GeometryInstance3D] = []
+		for slot in (transforms.size() if sparse else 1):
+			for lod in 2:
+				var draw: GeometryInstance3D
+				if sparse:
+					var plant := MeshInstance3D.new()
+					plant.mesh = meshes[lod]
+					plant.transform = transforms[slot]
+					decoration_root.add_child(plant)
+					draw = plant
+				else:
+					draw = WastelandLook.instanced(decoration_root, meshes[lod], transforms)
+				draw.material_override = terrain_accessory_shader
+				if lod == 0: draw.visibility_range_end = close_range
+				else: draw.visibility_range_begin = close_range
+				if not tree: draw.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				draws.append(draw)
+		instances[group] = draws
 	for id: String in diff.get("tree_cuts",{}):
 		sync_tree_cut(id, diff.tree_cuts[id])
 
@@ -560,7 +571,12 @@ func remove_resource(body: StaticBody3D) -> void:
 	body.queue_free()
 
 func hide_instance(group: String, index: int) -> void:
-	for batch: MultiMeshInstance3D in instances[group]:
+	var draws: Array = instances[group]
+	if draws[0] is MeshInstance3D:
+		draws[index * 2].hide()
+		draws[index * 2 + 1].hide()
+		return
+	for batch: MultiMeshInstance3D in draws:
 		var transform := batch.multimesh.get_instance_transform(index)
 		transform.basis = Basis.IDENTITY.scaled(Vector3.ONE * 0.0001)
 		batch.multimesh.set_instance_transform(index, transform)

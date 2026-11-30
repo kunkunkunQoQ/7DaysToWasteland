@@ -2,8 +2,18 @@ extends RefCounted
 
 const LAYER := 32
 
+class Binding:
+	var shape: CollisionShape3D
+	var bone: int
+	var local: Transform3D
+
+	func _init(node: CollisionShape3D, bone_id: int, frame: Transform3D) -> void:
+		shape = node
+		bone = bone_id
+		local = frame
+
 var areas: Dictionary = {}
-var bindings: Array[Dictionary] = []
+var bindings: Array[Binding] = []
 
 func fit(actor: WastelandCreature) -> void:
 	for area: Area3D in areas.values():
@@ -76,7 +86,7 @@ func _box(actor: WastelandCreature, zone: String, joint: String, offset: Vector3
 	node.name = joint
 	node.shape = shape
 	areas[zone].add_child(node)
-	bindings.append({"shape": node, "bone": actor.skeleton.find_bone(joint), "offset": offset, "axis":axis})
+	bindings.append(Binding.new(node, actor.skeleton.find_bone(joint), Transform3D(axis,offset)))
 
 func bone_at(body: CollisionObject3D, shape_id: int, point: Vector3) -> StringName:
 	if body is Area3D and body in areas.values() and shape_id >= 0 and shape_id < body.get_child_count():
@@ -109,7 +119,9 @@ func enable(value: bool) -> void:
 		area.collision_layer = LAYER if value else 0
 
 func pose(actor: WastelandCreature) -> void:
-	var root := actor.rig.transform * actor.skeleton.transform
+	var skeleton := actor.skeleton
+	var root := actor.rig.transform * skeleton.transform
 	for row in bindings:
-		var joint := root * actor.skeleton.get_bone_global_pose(row.bone)
-		row.shape.transform = Transform3D((joint.basis * Basis(row.axis)).orthonormalized(), joint * Vector3(row.offset))
+		# The authored size already includes the rig scale. Keep scale for locating
+		# the box centre, then discard it when orienting the collision shape.
+		row.shape.transform = (root * skeleton.get_bone_global_pose(row.bone) * row.local).orthonormalized()

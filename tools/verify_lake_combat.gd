@@ -23,8 +23,8 @@ func _start() -> void:
 		if lake.drivers.has(id) and not lake.drivers[id].balance.support_enabled:
 			initial_rigs[id] = lake.drivers[id].get_instance_id()
 	_check(initial_rigs.size()==lake.SCHOOL_SIZE and patch.school.visible and lake.individual_fish[patch.fish_ids[0]].model.visible==false,"six swimming rigs have independent bodies, no ground steps and one school rendering each segment")
-	if not lake.individual_fish.is_empty():
-		var id: String = lake.individual_fish.keys()[0]
+	if lake.drivers.has(patch.fish_ids[0]):
+		var id: String = patch.fish_ids[0]
 		var drive: Node3D = lake.drivers[id]
 		var start: Vector3 = drive.center()
 		_check(drive.body_for("PectoralL") != null and drive.body_for("PectoralR") != null and drive.body_for("DorsalRear") != null and drive.body_for("Tail") != null,"individual paired pectorals, dorsal fins and tail have real moving bodies")
@@ -32,6 +32,25 @@ func _start() -> void:
 			_advance(s,1.0/60.0)
 			await physics_frame
 		_check(drive.center().distance_to(start) > 0.01,"physical fish swims along the moving school route")
+		if DisplayServer.get_name() != "headless":
+			var slot := patch.fish_ids.find(id)
+			s.player.camera.look_at(drive.center())
+			s.player.camera.make_current()
+			lake._refresh_visible_skins()
+			var aligned := true
+			for part in patch.segments.size():
+				var drawn := patch.segments[part].multimesh.get_instance_transform(slot)
+				var solved: Transform3D = drive.segment_world_pose(part)
+				aligned = aligned and drawn.is_equal_approx(solved)
+			_check(aligned,"each visible school segment draws its current solved rigid body")
+			var camera := s.player.camera
+			camera.look_at(2.0 * camera.global_position - drive.center())
+			lake._refresh_visible_skins()
+			var hidden := patch.school.multimesh.get_instance_transform(slot).basis.x.length() < 0.001
+			camera.look_at(drive.center())
+			lake._refresh_visible_skins()
+			_check(hidden and patch.school.multimesh.get_instance_transform(slot).is_equal_approx(drive.segment_world_pose(0)),
+				"turning away clears the old fish instance and turning back draws its current body")
 	await physics_frame
 	var fish_id := _clear_fish(s,patch)
 	_check(not fish_id.is_empty(),"a weapon ray acquires a particular member of a school")
@@ -85,6 +104,11 @@ func _start() -> void:
 		_check(not lake.combat_snapshot().has(fish_id) and lake.drivers.has(fish_id) and continuous==5,"offscreen replenishment restores the sixth fish while the five survivors keep their same bodies 150 metres away")
 	_prepare(s,patch)
 	s.bag.assign("",s.bag.active)
+	# The simulated day and corpse lifetime advanced without physics steps. Let the
+	# swimming bodies reach their current route before acquiring one with a melee ray.
+	for tick in 18:
+		_advance(s,1.0/60.0)
+		await physics_frame
 	var survivor := _clear_fish(s,patch)
 	var fish_recovered := false
 	if survivor!="":
@@ -97,7 +121,7 @@ func _start() -> void:
 			lake.strike(hit,float(lake.combat.rows[survivor].hp)-0.25,target+Vector3.UP,true)
 		var same_fish: bool = lake.combat.bodies.has(survivor) and _joint_rids(lake.combat.bodies[survivor].rig)==rids
 		_advance(s,1.2)
-		fish_recovered = same_fish and lake.drivers.get(survivor)==fish_rig and _joint_rids(fish_rig)==rids and fish_rig.pose_applied.get_connections().size()==1
+		fish_recovered = same_fish and lake.drivers.get(survivor)==fish_rig and _joint_rids(fish_rig)==rids and patch.fish_drives.count(fish_rig)==1
 	_check(fish_recovered,"a wounded fish resumes the school batch once with the same seven physics bodies")
 	var seen := {}
 	for specimen in lake.bottom_life:
@@ -144,10 +168,67 @@ func _start() -> void:
 	var same_bird: bool = lake.combat.bodies.has(patch.heron_id) and _joint_rids(lake.combat.bodies[patch.heron_id].rig)==heron_rids
 	_advance(s,1.2)
 	_check(same_bird and lake.drivers.has(patch.heron_id) and _joint_rids(lake.drivers[patch.heron_id])==heron_rids,"the landed heron resumes its route with its original physics bodies")
+	await _school_motor_rate(s, patch)
 	s.stream.refresh(patch.fishes+Vector3.RIGHT*600.0,1)
 	_advance(s,0.1)
 	_check(patch.fish_ids.all(func(id): return not lake.drivers.has(id) and not lake.individual_fish.has(id)),"unloading physical terrain releases the whole school's bodies")
 	await _done()
+
+func _school_motor_rate(s: WastelandSession, patch: WastelandLakeWildlife.Habitat) -> void:
+	var lake := s.stream.lake_wildlife
+	var bodies := {}
+	for id in patch.fish_ids:
+		bodies[id] = _joint_rids(lake.drivers.get(id))
+	var rate := Engine.physics_ticks_per_second
+	var dt := 1.0 / float(rate)
+	var ticks := ceili(rate * 0.4)
+	var camera := s.player.camera
+	camera.position = Vector3.ZERO
+	for stage: String in ["far behind", "far in view", "near behind"]:
+		var distance := 5.0 if stage == "near behind" else 58.0
+		s.player.global_position = patch.fishes + Vector3.RIGHT * distance + Vector3.UP * 2.0
+		camera.look_at(patch.fishes if stage == "far in view" else camera.global_position + Vector3.RIGHT)
+		_advance(s,dt)
+		var previous := {}
+		var starts := {}
+		var updates := {}
+		var reacting := {}
+		for id in patch.fish_ids:
+			var rig: WastelandActiveRagdoll = lake.drivers.get(id)
+			if rig == null or bodies[id].size() != 7:
+				_check(false,stage + " begins with seven physical bodies in every fish")
+				return
+			previous[id] = rig._last_world[0].origin
+			starts[id] = rig.center()
+			updates[id] = 0
+		for tick in ticks:
+			_advance(s,dt)
+			await physics_frame
+			for id in patch.fish_ids:
+				var rig: WastelandActiveRagdoll = lake.drivers.get(id)
+				if rig == null:
+					_check(false,stage + " retains the live school")
+					return
+				# This is the target actually consumed by the joint motors in the physics tick.
+				var target := rig._last_world[0].origin
+				if not target.is_equal_approx(previous[id]): updates[id] += 1
+				previous[id] = target
+				if rig.balance.strain > 0.0 or rig.balance.stepping_foot >= 0: reacting[id] = true
+		var interval := maxi(1,roundi(rate / 20.0)) if stage == "far behind" else 1
+		var expected := roundi(float(ticks) / interval)
+		var frequency_ok := true
+		var continuous := true
+		for id in patch.fish_ids:
+			var rig: WastelandActiveRagdoll = lake.drivers[id]
+			# A collision temporarily returns that individual to full-rate balance.
+			if stage == "far behind" and reacting.has(id):
+				frequency_ok = frequency_ok and updates[id] >= expected - 1 and updates[id] <= ticks
+			else:
+				frequency_ok = frequency_ok and absi(updates[id] - expected) <= 1
+			continuous = continuous and _joint_rids(rig) == bodies[id] and rig.center().distance_to(starts[id]) > 0.015
+		if stage == "far behind": frequency_ok = frequency_ok and patch.fish_ids.size() - reacting.size() >= 2
+		_check(frequency_ok,"%s school consumes %s motor targets per fish in %d ticks (%d expected when calm, %d reacting)" % [stage,updates.values(),ticks,expected,reacting.size()])
+		_check(continuous,stage + " school keeps swimming on the same seven rigid bodies per fish")
 
 func _natural_flight(s: WastelandSession,patch: WastelandLakeWildlife.Habitat) -> void:
 	var lake := s.stream.lake_wildlife

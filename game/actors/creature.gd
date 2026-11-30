@@ -10,6 +10,7 @@ const PhysicalRagdoll := preload("res://game/actors/physical_ragdoll.gd")
 const ActiveMotion := preload("res://game/actors/active_ragdoll.gd")
 const ImpactResistance := preload("res://game/actors/impact_resistance.gd")
 const RagdollHits := preload("res://game/actors/ragdoll_hits.gd")
+const TOON_SHADER := preload("res://shaders/toon.gdshader")
 const CORPSE_SECONDS := PhysicalRagdoll.CORPSE_SECONDS
 const WARDROBE_COUNT := 3 * 3 * 4
 
@@ -86,6 +87,9 @@ var capsule := CapsuleShape3D.new()
 var body_parts: Dictionary = {}
 var cloth_motion: Wardrobe.ClothMotion
 var render_colors: Dictionary = {}
+static var _shared_toon: Dictionary[Color, ShaderMaterial] = {}
+var _hit_tints: Dictionary[ShaderMaterial, ShaderMaterial] = {}
+var _toon_meshes: Dictionary[MeshInstance3D, ShaderMaterial] = {}
 var actor_rng := RandomNumberGenerator.new()
 var hurtboxes := preload("res://game/actors/infected_hitboxes.gd").new()
 var rest_contacts: Array[Dictionary] = []
@@ -119,7 +123,6 @@ func configure(owner_director: Node3D) -> void:
 	collider = CollisionShape3D.new()
 	collider.shape = capsule
 	ground_cast.shape = capsule
-	ground_cast.collision_mask = 2 | 8 | 128
 	ground_cast.exclude = [get_rid()]
 	ground_cast.margin = 0.015
 	add_child(collider)
@@ -189,6 +192,7 @@ func revive(kind: String, point: Vector3, night_wave: bool, previous: Dictionary
 	visible = true
 	collision_layer = 4 if animal else 4 | 128
 	collision_mask = 3 | 8 if animal else 3 | 8 | 128
+	ground_cast.collision_mask = collision_mask & ~1
 	global_position = point
 	print_position = point
 	print_distance = 0.0
@@ -218,7 +222,7 @@ func revive(kind: String, point: Vector3, night_wave: bool, previous: Dictionary
 	screamed = bool(previous.get("screamed", false))
 	offscreen = 0.0
 	hurt = 0.0
-	visible_hurt = -1.0
+	_set_hit_flash(0.0)
 	attack = 0.0
 	windup = 0.0
 	attack_kind = WastelandCreatureBrain.Action.NONE
@@ -234,8 +238,8 @@ func revive(kind: String, point: Vector3, night_wave: bool, previous: Dictionary
 	hurtboxes.enable(hp > 0.0)
 	if not animal:
 		_posture()
-	hurtboxes.pose(self)
 	if brain.state != WastelandCreatureBrain.State.DEAD: _ensure_active_motion()
+	if active_motion == null: hurtboxes.pose(self)
 	if brain.state in [WastelandCreatureBrain.State.DEAD, WastelandCreatureBrain.State.KNOCKDOWN]:
 		sync_ragdoll(previous.get("ragdoll_pose",PackedFloat32Array()), previous.get("ragdoll_impact",Vector3.ZERO),
 			previous.get("ragdoll_hit_at",Vector3.INF),previous.get("ragdoll_hit_bone",&""),previous.get("fall_launch",Vector3.INF))
@@ -405,6 +409,8 @@ func _rebuild_model() -> void:
 	skeleton.clear_bones()
 	body_parts.clear()
 	render_colors.clear()
+	_hit_tints.clear()
+	_toon_meshes.clear()
 	var height := float(spec.height)
 	capsule.height = height
 	capsule.radius = 0.29 if not spec.get("animal", false) else 0.32
@@ -472,6 +478,12 @@ func _rebuild_model() -> void:
 		cloth_motion = Wardrobe.dress(self)
 		InfectedLimbs.fit(self)
 	WastelandBestiary.attach_april_face(self)
+	for piece: MeshInstance3D in skeleton.find_children("*", "MeshInstance3D", true, false):
+		var paint := piece.material_override as ShaderMaterial
+		if paint and paint.shader == TOON_SHADER:
+			_toon_meshes[piece] = paint
+	visible_hurt = 0.0
+	if hurt > 0.0: _set_hit_flash(hurt)
 	hurtboxes.fit(self)
 	collider.position.y = capsule.height * 0.5
 
@@ -503,13 +515,25 @@ func _hand(side: int, offset: Vector3, pitch_angle: float, skin: Color, gripping
 	body_parts[label].add_child(hand)
 
 func _toon_material(color: Color) -> ShaderMaterial:
-	var key := color.to_html()
-	if not render_colors.has(key):
+	if not _shared_toon.has(color):
 		var paint := ShaderMaterial.new()
-		paint.shader = preload("res://shaders/toon.gdshader")
+		paint.shader = TOON_SHADER
 		paint.set_shader_parameter("tint", color)
-		render_colors[key] = paint
-	return render_colors[key]
+		_shared_toon[color] = paint
+	return _shared_toon[color]
+
+func _set_hit_flash(amount: float) -> void:
+	# Most bodies share a mesh and tint. Only the struck body's surfaces need a
+	# private material while flashing; the same mesh keeps its cloth blend shapes.
+	if (amount > 0.0) != (visible_hurt > 0.0):
+		for piece in _toon_meshes:
+			var original := _toon_meshes[piece]
+			if amount > 0.0 and not _hit_tints.has(original): _hit_tints[original] = original.duplicate()
+			piece.material_override = _hit_tints[original] if amount > 0.0 else original
+	if amount > 0.0:
+		for paint: ShaderMaterial in _hit_tints.values(): paint.set_shader_parameter("hurt", amount)
+	for paint: ShaderMaterial in render_colors.values(): paint.set_shader_parameter("hurt", amount)
+	visible_hurt = amount
 
 func apply_trap_slow(seconds: float, movement_scale: float) -> void:
 	trap_scale = minf(trap_scale if trap_left > 0.0 else 1.0, clampf(movement_scale, 0.0, 1.0))
@@ -608,9 +632,7 @@ func sync_ragdoll(pose: PackedFloat32Array, impact := Vector3.ZERO, hit_at := Ve
 			fall.launch_velocity = fall_launch
 			ragdoll.set_motion(fall_launch)
 		hurt = 0.0
-		visible_hurt = 0.0
-		for paint in render_colors.values():
-			paint.set_shader_parameter("hurt", 0.0)
+		_set_hit_flash(0.0)
 	collision_layer = 4 if brain.animal and hp > 0.0 else 0
 	collision_mask = 0
 	hurtboxes.enable(hp > 0.0)
@@ -662,6 +684,7 @@ func _ensure_active_motion() -> void:
 	active_motion = ActiveMotion.start(self,skeleton,session.stream)
 	if active_motion:
 		active_motion.pose_applied.connect(hurtboxes.pose.bind(self))
+		hurtboxes.pose(self)
 		if cloth_motion: active_motion.physics_pose_written.connect(cloth_motion.tick)
 
 func _watch_fall(drop: float) -> void:
@@ -805,9 +828,7 @@ func take_hit(amount: float, origin: Vector3, heavy := false, knockdown := false
 		session.audio.play_at("stone",global_position + Vector3.UP,0.68)
 	hp -= amount
 	hurt = 0.81
-	visible_hurt = hurt
-	for paint in render_colors.values():
-		paint.set_shader_parameter("hurt", hurt)
+	_set_hit_flash(hurt)
 	alerted = true
 	if hit_at.is_finite() and hit_bone == &"":
 		hit_bone = impact_bone(null,-1,hit_at)
@@ -1002,7 +1023,7 @@ func think(delta: float, player: WastelandSurvivor, teammates: Array[WastelandSu
 	sole_normal = Vector3.ZERO
 	if loaded:
 		surface_retry = maxf(0.0, surface_retry - delta)
-		if not animal and not submerged and not airborne and surface_retry <= 0.0:
+		if (not animal or physical_ground) and not submerged and not airborne and surface_retry <= 0.0:
 			var on_structure := capsule_grounded and not brain.route.ray(before + Vector3.UP * 0.16, before - Vector3.UP * 0.14, 2 | 8).is_empty()
 			ground_step = not on_structure and _walk_surface(before, next)
 			if not ground_step:
@@ -1122,7 +1143,8 @@ func _update_support(delta: float, distance: float) -> void:
 	motion_floor_normal = motion_floor_normal.lerp(normal,1.0-exp(-15.0*delta)).normalized()
 
 func _walk_surface(from: Vector3, next: Vector3) -> bool:
-	if velocity.y > 0.05 or velocity.y < -1.1 or brain.charge_left > 0.0:
+	var animal := brain.animal
+	if brain.charge_left > 0.0 or (not animal and (velocity.y > 0.05 or velocity.y < -1.1)):
 		return false
 	var surface: float = session.stream.ground_at(from)
 	var feet := from.y - surface
@@ -1133,6 +1155,20 @@ func _walk_surface(from: Vector3, next: Vector3) -> bool:
 	if absf(height - surface) > 0.02 + stride * tan(floor_max_angle):
 		return false
 	next.y = height + safe_margin
+	var normal := Vector3.ZERO
+	if animal:
+		# Follow the planted paws only on continuous ground. The full controller
+		# resolves ledges, edited cliffs, steep slopes and the first landing.
+		normal = session.stream.capsule_ground_normal(from,Vector3(next.x,height,next.z),capsule.radius)
+		if normal == Vector3.ZERO: return false
+		var clearance := (capsule.radius + safe_margin) / normal.y - capsule.radius
+		if absf(feet - clearance) > 0.035: return false
+		next.y = height + clearance
+		# cast_motion ignores shapes already touching the starting capsule.
+		# Let the native controller recover if a moving obstacle came into it.
+		ground_cast.transform = Transform3D(Basis.IDENTITY, from + collider.position)
+		ground_cast.motion = Vector3.ZERO
+		if not get_world_3d().direct_space_state.intersect_shape(ground_cast,1).is_empty(): return false
 	var motion := next - from
 	if motion.length_squared() > 0.000001:
 		# The terrain sampler interpolates the same four vertices used by the collider.
@@ -1143,6 +1179,7 @@ func _walk_surface(from: Vector3, next: Vector3) -> bool:
 		if result.size() != 2 or result[0] < 1.0:
 			return false
 		global_position = next
+	if animal: sole_normal = normal
 	velocity.y = 0.0
 	return true
 
@@ -1213,7 +1250,7 @@ func _pose(delta: float, distance: float, travel := -1.0) -> void:
 		if active_motion != null and active_motion.balance != null:
 			foot_contacts.recovery_foot = active_motion.balance.stepping_foot
 		# A step can begin before the trunk moves. This advances limb phase only.
-		if stepping and (not is_on_wall() or ground_intent.dot(get_wall_normal()) >= 0.0):
+		if stepping and (ground_step or not is_on_wall() or ground_intent.dot(get_wall_normal()) >= 0.0):
 			var starting_speed := minf(ground_intent.length()*0.55,clampf(capsule.height*0.40,0.20,0.75))
 			motion_distance = maxf(motion_distance,starting_speed*span)
 		var pivot := absf(angle_difference(motion_yaw, rotation.y)) * capsule.radius
@@ -1355,17 +1392,15 @@ func _pose(delta: float, distance: float, travel := -1.0) -> void:
 			active_motion.capture_targets()
 		if active_motion != null:
 			active_motion.balance.support_enabled = grounded_pose and not taking_off and not motion_water and motion_rest <= 0.01
-	if cloth_motion and active_motion == null:
-		cloth_motion.tick(span,distance)
-	hurtboxes.pose(self)
+	if active_motion == null:
+		if cloth_motion: cloth_motion.tick(span,distance)
+		hurtboxes.pose(self)
 
 func _fade_hit_flash(delta: float) -> void:
 	if hurt == 0.0 and visible_hurt == 0.0: return
 	hurt = maxf(0.0,hurt-delta*4.4)
 	if absf(visible_hurt-hurt) > 0.02 or hurt == 0.0:
-		visible_hurt = hurt
-		for paint in render_colors.values():
-			paint.set_shader_parameter("hurt",hurt)
+		_set_hit_flash(hurt)
 
 func _posture(span := 0.0) -> void:
 	var tilt := 0.0

@@ -19,6 +19,7 @@ var tail_flick := 0.0
 var on_bottom := false
 var planted_feet: Array[StringName] = []
 var route_point := Vector3.INF
+var route_group := 0
 var grounded_speed := 0.0
 
 func build(id: String, form: String, face := 0, preview := false) -> void:

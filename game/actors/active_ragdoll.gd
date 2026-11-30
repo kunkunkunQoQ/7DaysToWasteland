@@ -22,6 +22,27 @@ var _gravity := 18.0
 var _creature_stance_ik := false
 var _ground: GroundLocomotion
 var _paused_motion := PackedVector3Array()
+var _pose_tick := -1
+var _pose_frame := Transform3D.IDENTITY
+var distant_motors := false
+var _motor_elapsed := 0.0
+var _batched_skin := false
+
+# Instanced skins draw the solved segments directly. Their skeleton only supplies animation targets.
+func use_batched_skin() -> void:
+	restore_targets()
+	_batched_skin = true
+
+func segment_world_pose(index: int) -> Transform3D:
+	var part := _parts[index]
+	return part.body.global_transform * part.bind
+
+func _sync_model() -> void:
+	if not _batched_skin: super._sync_model()
+
+func refresh_distant_skin() -> void:
+	if distant_motors and not _batched_skin:
+		_sync_model()
 
 func _exit_tree() -> void:
 	if _ground: _ground.airborne()
@@ -53,7 +74,8 @@ static func start(owner_node: Node3D, model: Node3D, stream: Node3D, _priority :
 	return rig
 
 func restore_targets() -> void:
-	if not driving or _released: return
+	if not driving or _released or _batched_skin: return
+	_pose_tick = -1
 	for i in _parts.size():
 		var part := _parts[i]
 		if part.node != null: part.node.transform = _animation[i]
@@ -80,6 +102,7 @@ func rebind_avatar(person: WastelandPartyAvatar) -> void:
 func rebind_skeleton(target: Skeleton3D) -> void:
 	# The route and fallen meshes for a species use the same joints and bind order.
 	stop_ground_drive()
+	_batched_skin = false
 	_skeleton = target
 	_model = target
 	_face_model = target.get_parent() if target.get_parent().has_method("sync_head") else null
@@ -88,6 +111,7 @@ func rebind_skeleton(target: Skeleton3D) -> void:
 func follow_relocation() -> void:
 	var offset := (_model.global_transform * _targets[0]).origin - center()
 	if offset.length_squared() <= 2.5 * 2.5: return
+	_pose_tick = -1
 	if _ground: _ground.airborne()
 	for part in _parts:
 		part.body.global_position += offset
@@ -123,6 +147,7 @@ func limit_blocked_travel(blocked: Vector3) -> void:
 	var anchor := (_model.global_transform * _targets[0]).origin
 	var excess := (center() - anchor).dot(outward) - 0.035
 	if excess <= 0.0: return
+	_pose_tick = -1
 	# The wider capsule hit an obstacle that the pelvis could fit past.
 	# Project only the rejected component; leave tangential motion and the pose intact.
 	for part in _parts:
@@ -184,16 +209,24 @@ func kick_at(velocity: Vector3, at: Vector3, bone: StringName = &"") -> void:
 
 func capture_targets() -> void:
 	if not driving or _released: return
-	var frame := _model.global_transform.affine_inverse()
-	for i in _parts.size():
-		var part := _parts[i]
-		if part.node != null:
+	_pose_frame = _model.global_transform
+	if _skeleton == null:
+		var frame := _pose_frame.affine_inverse()
+		for i in _parts.size():
+			var part := _parts[i]
 			_animation[i] = part.node.transform
 			_targets[i] = frame * part.node.global_transform * _inverse_bind[i]
-		else:
+	else:
+		# Creature and lake drivers use the skeleton itself as their model frame.
+		for i in _parts.size():
+			var part := _parts[i]
 			_animation[i] = _skeleton.get_bone_pose(part.bone)
-			_targets[i] = frame * _skeleton.global_transform * _skeleton.get_bone_global_pose(part.bone) * _inverse_bind[i]
+			_targets[i] = _skeleton.get_bone_global_pose(part.bone) * _inverse_bind[i]
+		if _model != _skeleton:
+			var skeleton_frame := _pose_frame.affine_inverse() * _skeleton.global_transform
+			for i in _targets.size(): _targets[i] = skeleton_frame * _targets[i]
 	_sync_model()
+	_pose_tick = Engine.get_physics_frames() if Engine.is_in_physics_frame() else -1
 	pose_applied.emit()
 
 func _physics_process(dt: float) -> void:
@@ -207,6 +240,18 @@ func _physics_process(dt: float) -> void:
 	var frame := _model.global_transform
 	var hub_goal := frame * _targets[0]
 	var hub_step := hub_goal.origin - _last_world[0].origin
+	var teleported := hub_step.length_squared() > 2.5 * 2.5
+	var physics_dt := dt
+	_motor_elapsed += dt
+	# Offscreen lake fauna keep their native contacts and joints on every solver tick.
+	# Sample their muscle targets at 20 Hz, offset by rig to spread the work.
+	if distant_motors and not teleported and balance.strain <= 0.0 and balance.stepping_foot < 0:
+		var interval := maxi(1, roundi(Engine.physics_ticks_per_second / 20.0))
+		if (Engine.get_physics_frames() + get_instance_id()) % interval != 0:
+			_publish_pose(frame, physics_dt, false)
+			return
+	dt = _motor_elapsed
+	_motor_elapsed = 0.0
 	var pose_offset := center() - hub_goal.origin if _ground else Vector3.ZERO
 	var velocity_offset := motion() - hub_step / dt if _ground else Vector3.ZERO
 	if _ground and _ground.on_ground:
@@ -216,13 +261,15 @@ func _physics_process(dt: float) -> void:
 		velocity_offset.y = 0.0
 	# A respawn, a network correction or a floating-origin relocation should
 	# relocate the whole rig instead of dragging it across the intervening map.
-	var teleported := hub_goal.origin.distance_squared_to(_last_world[0].origin) > 2.5 * 2.5
+	var ground_delta := Vector3.ZERO
 	if teleported:
 		balance.reset()
 		if _ground: _ground.airborne()
 	else:
 		balance.advance(dt)
-		if _ground: _ground.push(self, hub_goal.origin, _gravity, dt)
+		if _ground: ground_delta = _ground.ground_reaction(self, hub_goal.origin, _gravity, dt)
+	var recovering := balance.is_recovering()
+	var standing := _ground != null and _ground.on_ground
 	for i in _parts.size():
 		var part := _parts[i]
 		var body := part.body
@@ -233,23 +280,36 @@ func _physics_process(dt: float) -> void:
 			body.linear_velocity = Vector3.ZERO
 			body.angular_velocity = Vector3.ZERO
 		else:
-			goal = balance.target(i,goal)
-			_drive_limb(part,goal,last,dt,balance.frequency_scale(i),pose_offset,velocity_offset)
+			var frequency_scale := 1.0
+			if recovering:
+				goal = balance.target(i,goal)
+				frequency_scale = balance.frequency_scale(i)
+			_drive_limb(part,goal,last,dt,frequency_scale,pose_offset,velocity_offset,standing,ground_delta)
 		_last_world[i] = goal
-	_sync_model()
-	physics_pose_written.emit(dt)
-	pose_applied.emit()
+	# Capture already put the solved bodies back on the visible rig. Motor impulses
+	# change velocity here; the solver integrates the next pose after this tick.
+	_publish_pose(frame, physics_dt, teleported)
+
+func _publish_pose(frame: Transform3D, physics_dt: float, teleported: bool) -> void:
+	var publish_pose := teleported or _pose_tick != Engine.get_physics_frames() or frame != _pose_frame
+	# Distant lake skins already receive the solved pose at each route sample.
+	# Their physical bodies continue to advance between those visual samples.
+	if distant_motors and not teleported and not balance.is_recovering() and not physics_pose_written.has_connections() and not pose_applied.has_connections():
+		return
+	if publish_pose: _sync_model()
+	physics_pose_written.emit(physics_dt)
+	if publish_pose: pose_applied.emit()
 
 func _add_to_budget() -> void:
 	if not driving: super._add_to_budget()
 
 func _drive_limb(part: Segment, goal: Transform3D, last: Transform3D, dt: float, frequency_scale: float,
-		pose_offset: Vector3, velocity_offset: Vector3) -> void:
+		pose_offset: Vector3, velocity_offset: Vector3, standing: bool, ground_delta: Vector3) -> void:
 	var body := part.body
 	var root_part := part.parent < 0
-	var standing: bool = _ground != null and _ground.on_ground
+	var support := _ground.foot_support(body) if standing else GroundLocomotion.Support.NONE
 	var world_foot := standing and ((_avatar != null and _avatar.ankle_joints.has(part.node))
-		or (_creature_stance_ik and _ground.is_planned_stance(body)))
+		or (_creature_stance_ik and support == GroundLocomotion.Support.PLANTED))
 	var hz := (52.0 if root_part or world_foot else 30.0)*frequency_scale
 	var error := goal.origin - body.global_position
 	var target_velocity := (goal.origin - last.origin) / dt
@@ -258,7 +318,7 @@ func _drive_limb(part: Segment, goal: Transform3D, last: Transform3D, dt: float,
 	if not world_foot:
 		error += pose_offset
 		target_velocity += velocity_offset
-	var sole: bool = standing and _ground.is_stance(body)
+	var sole := support != GroundLocomotion.Support.NONE
 	if sole: error.y -= minf(0.032, part.extents.y * 0.42)
 	var parent_body: RigidBody3D
 	if not root_part: parent_body = _parts[part.parent].body
@@ -271,16 +331,19 @@ func _drive_limb(part: Segment, goal: Transform3D, last: Transform3D, dt: float,
 		acceleration += Vector3.UP * _gravity * body.gravity_scale
 		body.apply_central_impulse(acceleration.limit_length(240.0 if root_part else 120.0) * body.mass * dt)
 	else:
+		var impulse := ground_delta * body.mass
 		if standing:
 			# Stance servos hold the torso upright and load the soles. Horizontal
 			# travel still requires a measured ground reaction at a foot.
 			var lift := acceleration.y + (0.0 if sole else _gravity * body.gravity_scale)
-			body.apply_central_impulse(Vector3.UP * clampf(lift,-100.0,140.0) * body.mass * dt)
+			impulse.y += clampf(lift,-100.0,140.0) * body.mass * dt
 			acceleration.y = 0.0
 		if parent_body:
 			var internal := acceleration.limit_length(95.0) * body.mass * dt
-			body.apply_central_impulse(internal)
+			impulse += internal
 			parent_body.apply_central_impulse(-internal)
+		if standing or parent_body:
+			body.apply_central_impulse(impulse)
 	var desired := goal.basis
 	var omega := body.angular_velocity
 	var target_omega := (Muscle.rotation_error(goal.basis,last.basis) / dt).limit_length(20.0)
@@ -291,14 +354,14 @@ func _drive_limb(part: Segment, goal: Transform3D, last: Transform3D, dt: float,
 	if parent_body:
 		if not world_foot:
 			var parent_goal := _last_world[part.parent].basis
-			desired = parent_body.global_basis.orthonormalized() * parent_goal.transposed() * goal.basis
+			desired = parent_body.global_basis * parent_goal.transposed() * goal.basis
 			if aim_weight>0.0:
 				# Aiming counters the forearm's roll while the physical joint still reacts to obstructions.
 				desired = desired.slerp(goal.basis,aim_weight)
 		var parent_inverse := parent_body.get_inverse_inertia_tensor()
-		var relative_weight := 1.0-aim_weight
-		mobility = Basis(mobility.x + parent_inverse.x*relative_weight,mobility.y + parent_inverse.y*relative_weight,mobility.z + parent_inverse.z*relative_weight)
-	var rotation_gap := Muscle.rotation_error(desired,body.global_basis.orthonormalized())
+		if aim_weight > 0.0: parent_inverse *= 1.0 - aim_weight
+		mobility = Basis(mobility.x + parent_inverse.x,mobility.y + parent_inverse.y,mobility.z + parent_inverse.z)
+	var rotation_gap := Muscle.rotation_error(desired,body.global_basis)
 	if aim_weight>0.0:
 		hz = lerpf(hz,84.0*frequency_scale,aim_weight)
 		damping = 2.0*hz
@@ -313,6 +376,8 @@ func _drive_limb(part: Segment, goal: Transform3D, last: Transform3D, dt: float,
 			if parent_body: parent_body.apply_torque_impulse(-angular_impulse)
 
 func let_go(impact := Vector3.ZERO, at := Vector3.INF, bone: StringName = &"") -> Node3D:
+	distant_motors = false
+	_motor_elapsed = 0.0
 	stop_ground_drive()
 	driving = false
 	if balance: balance.stop()

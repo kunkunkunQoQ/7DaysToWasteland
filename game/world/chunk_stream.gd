@@ -416,6 +416,31 @@ func ground_normal_at(at: Vector3) -> Vector3:
 		return Vector3(points[i].y-points[i+1].y,step,points[i].y-points[i+grid].y).normalized()
 	return Vector3(points[i+grid].y-points[i+grid+1].y,step,points[i+1].y-points[i+grid+1].y).normalized()
 
+func capsule_ground_normal(from: Vector3, ground: Vector3, radius: float) -> Vector3:
+	var cell := WastelandTerrainGen.chunk_at(Vector2(ground.x,ground.z))
+	var chunk: WastelandChunk = active.get(cell)
+	if chunk == null: return Vector3.ZERO
+	var origin := Vector2(cell * SIZE)
+	var start := Vector2(from.x,from.z) - origin
+	var end := Vector2(ground.x,ground.z) - origin
+	var step := float(WastelandTerrainGen.STEP)
+	var pad := Vector2.ONE * radius
+	var first := Vector2i(((start.min(end)-pad)/step).floor())
+	var last := Vector2i(((start.max(end)+pad)/step).floor()) + Vector2i.ONE
+	var grid := WastelandTerrainGen.GRID
+	if first.x < 0 or first.y < 0 or last.x >= grid or last.y >= grid: return Vector3.ZERO
+	var normal := ground_normal_at(ground)
+	if normal.y < 0.94: return Vector3.ZERO
+	var local := Vector3(end.x,ground.y,end.y)
+	var points: PackedVector3Array = chunk.navigation_data.points
+	# Check every triangle touched by the swept footprint, including across
+	# cell edges. A steep step beside the capsule can block it before its centre
+	# reaches that step.
+	for z in range(first.y,last.y+1):
+		for x in range(first.x,last.x+1):
+			if absf(normal.dot(points[z*grid+x]-local)) > 0.025: return Vector3.ZERO
+	return normal
+
 func mineral_warmth(at:Vector3)->float:
 	var chunk:WastelandChunk=active.get(WastelandTerrainGen.chunk_at(Vector2(at.x,at.z)))
 	if chunk==null or not chunk.spring_at.is_finite() or absf(chunk.spring_at.y-at.y)>1.6: return 0.0

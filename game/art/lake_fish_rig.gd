@@ -10,11 +10,18 @@ const MASK_SIZE := Vector2(0.227,0.244)
 const SPINE := Vector3(0,0,0.070)
 const PEDUNCLE := Vector3(0,0,0.180)
 
-static var forms := {}
-static var physical_forms := {}
 const SEGMENTS := ["FishBody", "Spine", "Tail", "PectoralL", "PectoralR", "DorsalFront", "DorsalRear"]
 const PARENTS := [-1, 0, 1, 0, 0, 0, 1]
 const PIVOTS := [Vector3.ZERO, SPINE, PEDUNCLE, Vector3(-0.076,-0.038,-0.085), Vector3(0.076,-0.038,-0.085), Vector3(0,0.10,-0.018), Vector3(0,0.105,0.028)]
+
+class SchoolSkeleton extends Skeleton3D:
+	var segment_bounds := {}
+
+	func ragdoll_bounds() -> Dictionary:
+		return segment_bounds
+
+static var forms := {}
+static var physical_forms := {}
 var spine := MeshInstance3D.new()
 var tail := MeshInstance3D.new()
 var phase := 0.0
@@ -78,21 +85,36 @@ func animate(beat: float, effort: float) -> void:
 	spine.transform = spine_transform(beat,effort)
 	tail.transform = tail_transform(beat,effort)
 
-# The school draws these segments in batches using the same bones as an individual fish.
-func build_physical(form: String, variant: int, beat: float, effort: float) -> Skeleton3D:
-	set_process(false)
-	var skeleton := Skeleton3D.new()
-	add_child(skeleton)
-	geometry(form == "local")
-	var meshes: Array = physical_forms[form == "local"]
+static func _add_bones(skeleton: Skeleton3D) -> void:
 	for i in SEGMENTS.size():
 		var label: String = SEGMENTS[i]
 		skeleton.add_bone(label)
 		skeleton.set_bone_parent(i, PARENTS[i])
 		skeleton.set_bone_rest(i, Transform3D(Basis.IDENTITY, PIVOTS[i]))
 		skeleton.reset_bone_pose(i)
+
+# School members use the same anatomy as the individual mesh, which is only needed when knocked down.
+static func build_school(parent: Node3D, mottled: bool, beat: float, effort: float) -> Skeleton3D:
+	var skeleton := SchoolSkeleton.new()
+	parent.add_child(skeleton)
+	_add_bones(skeleton)
+	geometry(mottled)
+	var meshes: Array = physical_forms[mottled]
+	for i in meshes.size():
+		skeleton.segment_bounds[i] = meshes[i].get_aabb()
+	pose_physical(skeleton, beat, effort)
+	return skeleton
+
+func build_physical(form: String, variant: int, beat: float, effort: float) -> Skeleton3D:
+	set_process(false)
+	var skeleton := Skeleton3D.new()
+	add_child(skeleton)
+	_add_bones(skeleton)
+	geometry(form == "local")
+	var meshes: Array = physical_forms[form == "local"]
+	for i in SEGMENTS.size():
 		var bone := BoneAttachment3D.new()
-		bone.bone_name = label
+		bone.bone_name = SEGMENTS[i]
 		skeleton.add_child(bone)
 		var piece := spine if i == 1 else tail if i == 2 else MeshInstance3D.new()
 		bone.add_child(piece)

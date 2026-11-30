@@ -66,10 +66,13 @@ func _trial(kind: String, base: Vector3, height: float, fatal: bool, water: bool
 	var xp := s.progress.xp
 	var kills := int(s.progress.records.get("kill_"+kind,0))
 	var drops := s.hordes.trophy_rng.state
-	for i in 12:
+	# Let the spawned feet take the load before removing their platform.
+	for i in 90:
 		await physics_frame
 		actor.think(DT,s.player)
-	check(actor.grounded() and actor.active_motion==rig,kind+" stands on a real removable support with driven joints")
+		if i >= 11 and actor.grounded() and actor.active_motion == rig and absf(rig.motion().y) < 0.5:
+			break
+	check(actor.grounded() and actor.active_motion==rig and absf(rig.motion().y)<0.5,kind+" stands on a real removable support with driven joints")
 	platform.queue_free()
 	var free_height := -1.0
 	var launch_speed := 0.0

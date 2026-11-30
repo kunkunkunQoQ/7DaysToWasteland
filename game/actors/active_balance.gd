@@ -28,11 +28,11 @@ var _yield := PackedFloat32Array()
 var _recovery_rate := PackedFloat32Array()
 var _sensors: Array[int] = []
 var _blocked := PackedByteArray()
-var _rig: Node3D
+var _rig: WastelandActiveRagdoll
 
-func setup(rig: Node3D, crawling: bool) -> void:
+func setup(rig: WastelandActiveRagdoll, crawling: bool) -> void:
 	_rig = rig
-	var parts: Array = rig._parts
+	var parts := rig._parts
 	_leg.resize(parts.size())
 	_leg.fill(-1)
 	_leg_weight.resize(parts.size())
@@ -121,7 +121,7 @@ func hit(push: Vector3, at: Vector3, bone: StringName) -> void:
 		if at.is_finite():
 			var best := INF
 			for j in _rig._parts.size():
-				var part = _rig._parts[j]
+				var part := _rig._parts[j]
 				var local: Vector3 = part.body.to_local(at)
 				var gap := local.distance_squared_to(local.clamp(-part.extents,part.extents))
 				if gap<best:
@@ -179,20 +179,24 @@ func _choose_step(request: Vector3) -> void:
 
 func advance(dt: float) -> void:
 	for i in _sensors:
+		var state := PhysicsServer3D.body_get_direct_state(_rig._own_rids[i])
+		var count := state.get_contact_count() if state else 0
+		if count == 0:
+			_blocked[i] = 0
+			continue
 		var body: RigidBody3D = _rig._parts[i].body
-		var state := PhysicsServer3D.body_get_direct_state(body.get_rid())
 		var strongest := Vector3.ZERO
-		if state:
-			for c in state.get_contact_count():
-				var normal := state.get_contact_local_normal(c)
-				if absf(normal.y)>0.78: continue
-				var speed := state.get_contact_impulse(c).dot(normal)/body.mass
-				if speed>strongest.length(): strongest = normal*speed
+		for c in count:
+			var normal := state.get_contact_local_normal(c)
+			if absf(normal.y)>0.78: continue
+			var speed := state.get_contact_impulse(c).dot(normal)/body.mass
+			if speed>strongest.length(): strongest = normal*speed
 		# One response at impact, without retriggering it while a body leans against a wall.
-		if strongest.length_squared()>0.64 and _blocked[i]==0:
+		var strength := strongest.length_squared()
+		if strength>0.64 and _blocked[i]==0:
 			_react(i,strongest)
 			_blocked[i] = 1
-		elif strongest.length_squared()<0.04:
+		elif strength<0.04:
 			_blocked[i] = 0
 	# Inputs and network hits may arrive on a render frame; query the ground only in physics.
 	if not _step_request.is_zero_approx():
@@ -224,6 +228,9 @@ func step_offset(side: int) -> Vector3:
 
 func frequency_scale(i: int) -> float:
 	return 1.0-0.62*_yield[i]
+
+func is_recovering() -> bool:
+	return _remaining > 0.0 or stepping_foot >= 0
 
 func impact_weight(i: int) -> float:
 	var parent: int = _rig._parts[i].parent

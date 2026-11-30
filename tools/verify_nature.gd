@@ -34,9 +34,13 @@ func run() -> void:
 				session.bag.assign("",0)
 			strike(body,1000,1 if kind=="bedrock" else 0)
 			check(session.bag.count(product)>before and not chunk.small_nature.has(target),"harvest "+kind)
-			for batch: MultiMeshInstance3D in chunk.instances[model.group]:
-				if DisplayServer.get_name()=="headless": continue
-				check(batch.multimesh.get_instance_transform(model.instance).basis.x.length()<0.001,"harvest hides batch slot "+kind)
+			var draws: Array = chunk.instances[model.group]
+			if draws[0] is MeshInstance3D:
+				var slot: int = model.instance * 2
+				check(not draws[slot].visible and not draws[slot + 1].visible,"harvest hides both mesh LODs "+kind)
+			elif DisplayServer.get_name()!="headless":
+				for batch: MultiMeshInstance3D in draws:
+					check(batch.multimesh.get_instance_transform(model.instance).basis.x.length()<0.001,"harvest hides batch slot "+kind)
 			harvested[kind]=[coord,target]
 			strike(body,1000,1)
 			check(session.stream.chunk_diff(coord).removed.has(target),"stable deletion "+kind)

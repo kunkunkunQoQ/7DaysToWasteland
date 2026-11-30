@@ -7,6 +7,12 @@ signal landing_contact(bone: StringName, point: Vector3, normal: Vector3, closin
 const WORLD_MASK := 1 | 2 | 8
 const CORPSE_SECONDS := 20.0
 const CONTACT_LAYER := 1 << 17
+# Each rig selects seven of the upper fourteen physics layers. Its mask sees the
+# complementary seven, so overlapping limbs only form pairs across different rigs.
+const RIG_LAYER_SHIFT := 18
+const RIG_SLOT_COUNT := 128
+const RIG_SLOT_BITS := RIG_SLOT_COUNT - 1
+const RIG_LAYER_MASK := ((1 << 14) - 1) << RIG_LAYER_SHIFT
 const ACTIVE_GROUP := &"simulating_ragdolls"
 const ACTIVE_BUDGET := 12
 const PACKED_STRIDE := 7
@@ -48,6 +54,29 @@ var _water_poll := 0.0
 var _submerged := false
 var _watching_landing := false
 static var _skin_bounds := {}
+static var _next_filter_slot := 0
+static var _free_filter_slots: Array[int] = []
+var _filter_slot := -1
+var _segment_layer := CONTACT_LAYER
+var _segment_mask := WORLD_MASK | CONTACT_LAYER
+
+func _claim_collision_layers() -> void:
+	if not _free_filter_slots.is_empty():
+		_filter_slot = _free_filter_slots.pop_back()
+	elif _next_filter_slot < RIG_SLOT_COUNT:
+		_filter_slot = _next_filter_slot
+		_next_filter_slot += 1
+	if _filter_slot < 0:
+		# Overflow rigs keep pair exceptions. All regular rigs can still see them.
+		_segment_layer = CONTACT_LAYER | RIG_LAYER_MASK
+		return
+	var bits := (_filter_slot | ((RIG_SLOT_BITS ^ _filter_slot) << 7)) << RIG_LAYER_SHIFT
+	_segment_layer = CONTACT_LAYER | bits
+	_segment_mask = WORLD_MASK | (RIG_LAYER_MASK ^ bits)
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and _filter_slot >= 0:
+		_free_filter_slots.append(_filter_slot)
 
 func _ready() -> void:
 	top_level = true
@@ -60,6 +89,7 @@ func begin(model: Node3D, impact := Vector3.ZERO, at := Vector3.INF, bone: Strin
 	if model is WastelandPartyAvatar:
 		_avatar = model
 		if _avatar.legs.size() == 2:
+			_claim_collision_layers()
 			_build_avatar()
 	else:
 		_skeleton = model as Skeleton3D
@@ -70,6 +100,7 @@ func begin(model: Node3D, impact := Vector3.ZERO, at := Vector3.INF, bone: Strin
 		if _skeleton != null and _skeleton.get_bone_count() > 0:
 			if _skeleton.get_parent().has_method("sync_head"):
 				_face_model = _skeleton.get_parent()
+			_claim_collision_layers()
 			_build_skeleton()
 	if _parts.is_empty():
 		return false
@@ -433,6 +464,8 @@ func _build_skeleton() -> void:
 		mapped[bone] = _segment(part, label, at, bounds, at.origin)
 
 static func skeleton_bounds(skeleton: Skeleton3D) -> Dictionary:
+	if skeleton.has_method(&"ragdoll_bounds"):
+		return skeleton.ragdoll_bounds()
 	var result := {}
 	for child in skeleton.get_children():
 		if child is BoneAttachment3D:
@@ -481,8 +514,8 @@ static func skeleton_bounds(skeleton: Skeleton3D) -> Dictionary:
 func _segment(part: Segment, label: String, joint_pose: Transform3D, bounds: AABB, anchor: Vector3) -> int:
 	var body := RigidBody3D.new()
 	body.name = "Body_" + label
-	body.collision_layer = CONTACT_LAYER
-	body.collision_mask = WORLD_MASK | CONTACT_LAYER
+	body.collision_layer = _segment_layer
+	body.collision_mask = _segment_mask
 	body.linear_damp = 0.28
 	body.angular_damp = 3.5
 	var trunk := label in ["torso", "hips", "breast", "shell", "carapace", "fishbody"]
@@ -522,8 +555,9 @@ func _segment(part: Segment, label: String, joint_pose: Transform3D, bounds: AAB
 	add_child(body)
 	# Authored folded wings, attached claws and compact crouches overlap in their start pose.
 	# Keep anatomical constraints inside each rig while permitting contacts with other bodies.
-	for other in _parts:
-		body.add_collision_exception_with(other.body)
+	if _filter_slot < 0:
+		for other in _parts:
+			body.add_collision_exception_with(other.body)
 	_own_rids.append(body.get_rid())
 	body.sleeping_state_changed.connect(_on_sleep_changed.bind(body))
 	part.body = body

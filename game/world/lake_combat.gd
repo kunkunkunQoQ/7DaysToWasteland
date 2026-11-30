@@ -35,20 +35,22 @@ func weapon_hit(lake: Node3D, from: Vector3, to: Vector3) -> Dictionary:
 		if not _near(body.rig.center(), from, to): continue
 		_trace(best, from, to, id, rows[id].kind, body.model, body.skeleton, body.model.global_transform)
 	for patch in lake.habitats:
-		var heron: Node3D = lake.drivers.get(patch.heron_id)
+		var heron: ActiveMotion = lake.drivers.get(patch.heron_id)
 		if heron != null and _near(heron.center(), from, to):
+			heron.refresh_distant_skin()
 			_trace(best, from, to, patch.heron_id, "heron", patch.upper, patch.upper.bones, patch.upper.global_transform)
 		for i in patch.fish_ids.size():
 			var pose: Transform3D = patch.fish_poses[i]
 			if not pose.origin.is_finite() or absent(patch.fish_ids[i]): continue
-			var fish: Node3D = lake.drivers.get(patch.fish_ids[i])
+			var fish: ActiveMotion = lake.drivers.get(patch.fish_ids[i])
 			if fish == null or not _near(fish.center(), from, to, 0.8): continue
 			var live: Dictionary = lake.individual_fish[patch.fish_ids[i]]
-			_trace(best, from, to, patch.fish_ids[i], "lake_fish", live.model, live.skeleton, pose, patch.beats[i], patch.dart)
+			_trace(best, from, to, patch.fish_ids[i], "lake_fish", live.model, live.skeleton, pose, patch.beats[i], patch.dart, fish)
 	for animal in lake.bottom_life:
 		var id: String = animal.get_meta("lake_id")
-		var drive: Node3D = lake.drivers.get(id)
+		var drive: ActiveMotion = lake.drivers.get(id)
 		if drive != null and _near(drive.center(), from, to):
+			drive.refresh_distant_skin()
 			_trace(best, from, to, id, animal.species, animal, animal.bones, animal.global_transform)
 	return best
 
@@ -56,14 +58,14 @@ func _near(at: Vector3, from: Vector3, to: Vector3, radius := 2.5) -> bool:
 	return at.distance_squared_to(Geometry3D.get_closest_point_to_segment(at, from, to)) < radius * radius
 
 func _trace(best: Dictionary, from: Vector3, to: Vector3, id: String, kind: String, model: Node3D,
-		skeleton: Skeleton3D, source: Transform3D, beat := 0.0, effort := 0.0) -> void:
+	skeleton: Skeleton3D, source: Transform3D, beat := 0.0, effort := 0.0, school_fish: ActiveMotion = null) -> void:
 	var nearest := float(best.get("distance", INF))
 	var bounds_by_bone := Rag.skeleton_bounds(skeleton)
 	for index: int in bounds_by_bone:
 		if bounds_by_bone[index] == null: continue
 		var bounds: AABB = bounds_by_bone[index]
 		var name := skeleton.get_bone_name(index)
-		var pose := skeleton.global_transform * skeleton.get_bone_global_pose(index)
+		var pose := school_fish.segment_world_pose(index) if school_fish else skeleton.global_transform * skeleton.get_bone_global_pose(index)
 		var radii := (bounds.size * 0.5).max(Vector3.ONE * 0.009)
 		pose *= Transform3D(Basis.from_scale(radii), bounds.get_center())
 		var inv := pose.affine_inverse()
