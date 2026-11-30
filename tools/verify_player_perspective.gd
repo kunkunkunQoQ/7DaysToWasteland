@@ -48,6 +48,7 @@ func run() -> void:
 	await _tap_view()
 	for tick in 40: await physics_frame
 	await _verify_actions()
+	await _verify_ground_view(floor_at)
 	await close_world()
 	print("PLAYER PERSPECTIVE: %d passed, %d failed" % [passed, failures])
 	quit(1 if failures else 0)
@@ -94,6 +95,46 @@ func _verify_actions() -> void:
 	check(fired, "the actual shot leaves the survivor on a line to the reticle and hits intervening cover")
 	target.free()
 	cover.free()
+
+func _verify_ground_view(floor_at: Vector3) -> void:
+	# Walk off an 11 cm curb at normal speed and sample the eye and the capsule on the same ticks.
+	_slab(floor_at + Vector3(0, 0.055, 2.0), Vector3(5.0, 0.11, 4.0), false)
+	for shoulder in [false, true]:
+		player.third_person = shoulder
+		player.rotation.y = 0.0
+		player.pitch = 0.0
+		player.eyes.rotation.x = 0.0
+		player.global_position = floor_at + Vector3(0.0, 0.17, 2.0)
+		for tick in 50: await physics_frame
+		var start_y := player.global_position.y
+		var last_body := start_y
+		var last_eye := player.camera.global_position.y
+		var body_drop := 0.0
+		var view_drop := 0.0
+		Input.action_press("up")
+		for tick in 120:
+			await physics_frame
+			body_drop = maxf(body_drop, last_body - player.global_position.y)
+			view_drop = maxf(view_drop, last_eye - player.camera.global_position.y)
+			last_body = player.global_position.y
+			last_eye = player.camera.global_position.y
+			if player.global_position.z < floor_at.z - 1.0: break
+		Input.action_release("up")
+		var mode := "shoulder" if shoulder else "first-person"
+		check(start_y - last_body > 0.09 and view_drop < body_drop * 0.75,
+			"%s curb descent reduces the largest vertical frame from %.1f to %.1f cm" % [mode, body_drop * 100.0, view_drop * 100.0])
+		for tick in 40: await physics_frame
+		check(absf(player.eyes.position.y - 1.62 * player.stature()) < 0.002,
+			"%s view settles back to standing eye height" % mode)
+	var rig := player.live_avatar.active_motion
+	rig.balance.hit(Vector3.RIGHT * 4.0, rig.center(), &"hips")
+	var lean := 0.0
+	var roll := 0.0
+	for tick in 24:
+		await physics_frame
+		lean = maxf(lean, absf(rig.balance.lean.x))
+		roll = maxf(roll, absf(player.camera.rotation.z))
+	check(lean > 0.02 and roll < 0.001, "the horizon stays level through a physical balance correction (%.1f cm lean, %.2f degrees roll)" % [lean * 100.0, rad_to_deg(roll)])
 
 func _aim_box(at: Vector3, size: Vector3) -> StaticBody3D:
 	var box := StaticBody3D.new()

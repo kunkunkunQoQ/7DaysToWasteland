@@ -45,6 +45,8 @@ var _landing_feet := 0
 var _feet := {}
 var _stance: Array[Foot] = []
 var _loaded: Array[Foot] = []
+var _rest_surface: PhysicsBody3D
+var _rest_hip := Vector3.ZERO
 var _mass := 0.0
 var _gravity := 18.0
 
@@ -69,6 +71,7 @@ func _track_foot(body: RigidBody3D) -> Foot:
 func plan(rig: Node3D, request: Vector3, planted: Array[StringName], normal: Vector3) -> void:
 	on_ground = true
 	desired = request.slide(Vector3.UP)
+	if not desired.is_zero_approx(): _rest_surface = null
 	floor_normal = normal.normalized() if normal.y > 0.0 else Vector3.UP
 	_stance.clear()
 	for bone in planted:
@@ -76,9 +79,9 @@ func plan(rig: Node3D, request: Vector3, planted: Array[StringName], normal: Vec
 		if body == null: continue
 		var foot := _track_foot(body)
 		if not _stance.has(foot): _stance.append(foot)
-	var striding := desired.length_squared() > 0.04
 	for foot: Foot in _feet.values():
-		foot.wants_grip = striding and _stance.has(foot)
+		# A planted sole still carries weight after the movement input is released.
+		foot.wants_grip = _stance.has(foot)
 		if not foot.wants_grip: foot.release_grip()
 
 func clear() -> void:
@@ -90,6 +93,7 @@ func clear() -> void:
 func airborne() -> void:
 	on_ground = false
 	desired = Vector3.ZERO
+	_rest_surface = null
 	_stance.clear()
 	_loaded.clear()
 	for foot: Foot in _feet.values():
@@ -237,10 +241,30 @@ func is_stance(body: RigidBody3D) -> bool:
 	var foot: Foot = _feet.get(body)
 	return on_ground and foot != null and (_stance.has(foot) or _loaded.has(foot))
 
+func _rest_correction(hip: RigidBody3D, relative: Vector3, normal: Vector3) -> Vector3:
+	# Keep the hips balanced over the settled feet, including aboard a moving
+	# body. A conveyor has no fixed sole grip and remains free to carry the rig.
+	var foot := _loaded[0]
+	if not desired.is_zero_approx() or not foot.grip.is_valid() or foot.traction <= 0.0:
+		_rest_surface = null
+		return Vector3.ZERO
+	if _rest_surface != foot.surface:
+		if relative.slide(Vector3.UP).length_squared() > 0.24 * 0.24: return Vector3.ZERO
+		_rest_surface = foot.surface
+		_rest_hip = _rest_surface.to_local(hip.global_position)
+	var offset := (_rest_surface.to_global(_rest_hip) - hip.global_position).slide(Vector3.UP)
+	# A shove beyond the width of the stance requires a new foothold.
+	if offset.length_squared() > 0.28 * 0.28:
+		_rest_surface = null
+		return Vector3.ZERO
+	return offset.slide(normal) * 70.0
+
 func push(rig: Node3D, hip_goal: Vector3, gravity: float, dt: float) -> void:
 	var hip: RigidBody3D = rig._parts[0].body
 	_contacts(hip)
-	if _loaded.is_empty(): return
+	if _loaded.is_empty():
+		_rest_surface = null
+		return
 	var surface_velocity := Vector3.ZERO
 	var normal := Vector3.ZERO
 	var traction := 0.0
@@ -258,12 +282,22 @@ func push(rig: Node3D, hip_goal: Vector3, gravity: float, dt: float) -> void:
 		var outward := separation.normalized()
 		goal -= outward * maxf(goal.dot(outward), 0.0)
 	var along := goal.slide(normal).normalized() * goal.length()
-	var tangent := ((along - relative.slide(normal)) * 7.0).limit_length(gravity * 0.95)
+	var travel := relative.slide(normal)
+	var heading := along.normalized()
+	# Keep momentum already directed into the requested stride. The planted leg
+	# braces against sideways motion, excess speed and a reversal of direction.
+	var retained := heading * clampf(travel.dot(heading), 0.0, along.length())
+	var excess := travel - retained
+	var brace := smoothstep(0.20, 2.0, excess.length())
+	var drive := ((along - retained) * 7.0).limit_length(gravity * 0.95)
+	var tangent := drive - excess * minf(25.0, 1.0 / dt)
 	var height_error := (hip_goal.y - hip.global_position.y) * normal.y
 	var extension := clampf(gravity * normal.y + 88.0 * height_error - 14.0 * relative.dot(normal), 0.0, gravity * 2.8)
-	# On an incline some traction carries the body's weight along the slope.
-	tangent += (Vector3.UP * gravity).slide(normal)
-	tangent = tangent.limit_length(extension * traction)
+	# The upright pose motors already support the body against world gravity.
+	# Applying the slope component here again drives an idle rig uphill.
+	tangent += _rest_correction(hip, relative, normal)
+	var braking_load := gravity * normal.y * 2.0 * brace
+	tangent = tangent.limit_length((extension + braking_load) * traction)
 	# Distribute the stance impulse along the joint chain by mass. Applying the
 	# entire body's impulse to a light ankle in one tick can buckle both knees.
 	var velocity_change := tangent * dt

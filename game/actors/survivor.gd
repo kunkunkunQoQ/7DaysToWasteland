@@ -33,6 +33,7 @@ const SHOULDER_OFFSET := Vector3(0.62, -0.12, 3.15)
 const CAMERA_CLEARANCE := 0.19
 var third_person := false
 var shoulder_fraction := 0.0
+var ground_view_offset := 0.0
 var camera_probe := PhysicsShapeQueryParameters3D.new()
 var profile := "ranger"
 var session: Node3D
@@ -270,6 +271,18 @@ func look(relative: Vector2) -> void:
 	pitch = clampf(pitch - relative.y, -1.49, 1.49)
 	eyes.rotation.x = pitch
 
+func _settle_ground_view(delta: float) -> void:
+	if swimming or is_instance_valid(mount_vehicle):
+		ground_view_offset = 0.0
+		return
+	# Counter the swept body's vertical step first, then let the eye settle onto the new level.
+	# Airborne motion and intentional crouch height still reach the view immediately.
+	if is_on_floor() or sole_normal.y > 0.0 or step_point.is_finite():
+		ground_view_offset -= get_position_delta().y
+	var headroom := maxf(0.0, stand_shape.height - 0.09 - eyes.position.y)
+	ground_view_offset = clampf(ground_view_offset * exp(-delta * 14.0), -0.16, minf(0.12, headroom))
+	eyes.position.y += ground_view_offset
+
 func update_optics(delta: float, aiming: bool) -> void:
 	if not is_knocked_down():
 		if third_person and not aiming:
@@ -420,6 +433,7 @@ func sync_ragdoll(mode: int, impact: Vector3, appearance: Dictionary = {}) -> vo
 		if mode == RagdollMode.KNOCKED_DOWN and owns_view: session.notify("被击倒了，正在起身", 1.5)
 
 func _set_ragdoll(mode: int, impact: Vector3, appearance: Dictionary = {}) -> void:
+	ground_view_offset = 0.0
 	impact_load = Vector2.ZERO
 	_stop_ground_drive()
 	live_last_position = Vector3.INF
@@ -592,6 +606,7 @@ func simulate(delta: float, controls: bool) -> void:
 	else:
 		_walk(delta, drive, controls)
 	if is_knocked_down(): return
+	_settle_ground_view(delta)
 	update_optics(delta,controls and session.optics_active())
 	submerged = wet_feet and eyes.global_position.y < (0.035 if submerged else -0.065)
 	breath = move_toward(breath, 0.0 if submerged else max_breath(), delta * (1.0 if submerged else 3.0))
@@ -1192,10 +1207,7 @@ func update_damage_feedback(delta: float) -> void:
 	var motion := clampf(float(session.options.display.impact_motion), 0.0, 1.0)
 	impact_kick=maxf(0.0,impact_kick-delta)
 	var pulse:=sin((0.105-impact_kick)*63.0)*impact_kick*0.14 if impact_kick>0.0 else 0.0
-	var tilt := 0.0
-	if is_instance_valid(live_avatar) and is_instance_valid(live_avatar.active_motion) and live_avatar.active_motion.balance:
-		tilt = clampf(-global_basis.x.dot(live_avatar.active_motion.balance.lean) * 0.27, -0.045, 0.045)
-	camera.rotation.z = (injury.roll()+pulse+tilt) * motion
+	camera.rotation.z = (injury.roll()+pulse) * motion
 	hand.hurt_dip = maxf(0.0, injury.kick_time / 0.38) * injury.kick_strength * motion
 	var critical := max_health() * 0.26
 	if health <= 0.0 or health >= critical:
