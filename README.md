@@ -1,6 +1,6 @@
 <h1 align="center">七日荒原</h1>
 <p align="center">
-  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/tag/v0.6.7"><img src="https://img.shields.io/badge/version-0.6.7-815526?style=flat-square" alt="游戏版本 0.6.7"></a>
+  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/tag/v0.6.8"><img src="https://img.shields.io/badge/version-0.6.8-815526?style=flat-square" alt="游戏版本 0.6.8"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android-475569?style=flat-square" alt="支持 Windows x64 和 Android">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL%203.0-45654D?style=flat-square" alt="开源许可 GPL 3.0，仅限第 3 版"></a>
 </p>
@@ -9,11 +9,11 @@
 
 <h2 align="center">下载游戏</h2>
 <p align="center">
-  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/download/v0.6.7/7DaysToWasteland-Windows-x64.zip"><img height="38" src="https://img.shields.io/badge/Windows%20x64-ZIP-1667A3?style=for-the-badge&amp;labelColor=174D73" alt="下载 Windows x64 压缩包"></a>
+  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/download/v0.6.8/7DaysToWasteland-Windows-x64.zip"><img height="38" src="https://img.shields.io/badge/Windows%20x64-ZIP-1667A3?style=for-the-badge&amp;labelColor=174D73" alt="下载 Windows x64 压缩包"></a>
   &nbsp;
-  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/download/v0.6.7/7DaysToWasteland.apk"><img height="38" src="https://img.shields.io/badge/Android-APK-28744D?style=for-the-badge&amp;labelColor=20573C" alt="下载安卓 APK"></a>
+  <a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/download/v0.6.8/7DaysToWasteland.apk"><img height="38" src="https://img.shields.io/badge/Android-APK-28744D?style=for-the-badge&amp;labelColor=20573C" alt="下载安卓 APK"></a>
 </p>
-<p align="center"><a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/tag/v0.6.7">查看 0.6.7 更新说明</a></p>
+<p align="center"><a href="https://github.com/kunkunkunQoQ/7DaysToWasteland/releases/tag/v0.6.8">查看 0.6.8 更新说明 · 布娃娃步态与第三人称</a></p>
 
 <p align="center"><img src="docs/screenshots/oak.webp" width="848" alt="荒原中的橡树，游戏实机动图"></p>
 
